@@ -6,9 +6,11 @@ REST endpoints for pipeline status, history, manual triggers, and health checks.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel
 
 from core.config import get_settings
@@ -17,6 +19,7 @@ from core.supervisor import Supervisor
 
 logger = logging.getLogger("patchpilot.api.routes")
 router = APIRouter(prefix="/api", tags=["api"])
+ui_router = APIRouter(tags=["ui"])
 
 _supervisor: Supervisor | None = None
 
@@ -243,3 +246,466 @@ def _to_summary(run) -> dict:
         created_at=run.created_at.isoformat(),
         error_message=run.error_message,
     ).model_dump()
+
+
+# ── Config UI ─────────────────────────────────────────────────────────
+
+
+def _load_env_map(env_path: str = ".env") -> dict[str, str]:
+    try:
+        raw = Path(env_path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    env_map: dict[str, str] = {}
+    for line in raw.splitlines():
+        if not line or line.lstrip().startswith("#"):
+            continue
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        env_map[key.strip()] = value.strip()
+    return env_map
+
+
+def _write_env_map(updates: dict[str, str], env_path: str = ".env") -> None:
+    try:
+        lines = Path(env_path).read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        lines = []
+
+    seen: set[str] = set()
+    new_lines: list[str] = []
+    for line in lines:
+        if not line or line.lstrip().startswith("#") or "=" not in line:
+            new_lines.append(line)
+            continue
+        key, _ = line.split("=", 1)
+        key = key.strip()
+        if key in updates:
+            new_lines.append(f"{key}={updates[key]}")
+            seen.add(key)
+        else:
+            new_lines.append(line)
+
+    for key, value in updates.items():
+        if key not in seen:
+            new_lines.append(f"{key}={value}")
+
+    Path(env_path).write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
+
+def _bool_to_env(value: bool) -> str:
+    return "true" if value else "false"
+
+
+def _env_to_bool(value: str | None, default: bool = False) -> bool:
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _get_form_value(form: dict, key: str, default: str = "") -> str:
+    value = form.get(key)
+    return value if isinstance(value, str) else default
+
+
+@ui_router.get("/ui", response_class=HTMLResponse)
+async def config_ui():
+    settings = get_settings()
+    env_map = _load_env_map()
+
+    sections = [
+        {
+            "title": "General",
+            "fields": [
+                {"key": "PATCHPILOT_APP_HOST", "label": "App host", "type": "text"},
+                {"key": "PATCHPILOT_APP_PORT", "label": "App port", "type": "number"},
+                {"key": "PATCHPILOT_LOG_LEVEL", "label": "Log level", "type": "select", "options": ["DEBUG", "INFO", "WARNING", "ERROR"]},
+                {"key": "PATCHPILOT_DEBUG", "label": "Debug", "type": "bool"},
+                {"key": "PATCHPILOT_SECRET_KEY", "label": "Secret key", "type": "secret"},
+            ],
+        },
+        {
+            "title": "AI Providers",
+            "fields": [
+                {"key": "PATCHPILOT_PRIMARY_PROVIDER", "label": "Primary provider", "type": "select", "options": ["gemini", "groq"]},
+                {"key": "PATCHPILOT_FALLBACK_PROVIDER", "label": "Fallback provider", "type": "select", "options": ["gemini", "groq"]},
+            ],
+        },
+        {
+            "title": "Gemini",
+            "fields": [
+                {"key": "PATCHPILOT_GEMINI__API_KEY", "label": "API key", "type": "secret"},
+                {"key": "PATCHPILOT_GEMINI__MODEL", "label": "Model", "type": "text"},
+                {"key": "PATCHPILOT_GEMINI__PRO_MODEL", "label": "Pro model", "type": "text"},
+                {"key": "PATCHPILOT_GEMINI__TEMPERATURE", "label": "Temperature", "type": "number", "step": "0.1"},
+            ],
+        },
+        {
+            "title": "Groq",
+            "fields": [
+                {"key": "PATCHPILOT_GROQ__API_KEY", "label": "API key", "type": "secret"},
+                {"key": "PATCHPILOT_GROQ__MODEL", "label": "Model", "type": "text"},
+                {"key": "PATCHPILOT_GROQ__FAST_MODEL", "label": "Fast model", "type": "text"},
+            ],
+        },
+        {
+            "title": "GitHub",
+            "fields": [
+                {"key": "PATCHPILOT_GITHUB__ENABLED", "label": "Enabled", "type": "bool"},
+                {"key": "PATCHPILOT_GITHUB__TOKEN", "label": "Token", "type": "secret"},
+                {"key": "PATCHPILOT_GITHUB__WEBHOOK_SECRET", "label": "Webhook secret", "type": "secret"},
+                {"key": "PATCHPILOT_GITHUB__AUTO_CREATE_PR", "label": "Auto create PR", "type": "bool"},
+                {"key": "PATCHPILOT_GITHUB__PR_DRAFT", "label": "PR draft", "type": "bool"},
+                {"key": "PATCHPILOT_GITHUB__TARGET_BRANCH", "label": "Target branch", "type": "text"},
+            ],
+        },
+        {
+            "title": "GitLab",
+            "fields": [
+                {"key": "PATCHPILOT_GITLAB__ENABLED", "label": "Enabled", "type": "bool"},
+                {"key": "PATCHPILOT_GITLAB__TOKEN", "label": "Token", "type": "secret"},
+                {"key": "PATCHPILOT_GITLAB__API_URL", "label": "API URL", "type": "text"},
+                {"key": "PATCHPILOT_GITLAB__WEBHOOK_SECRET", "label": "Webhook secret", "type": "secret"},
+            ],
+        },
+        {
+            "title": "Jenkins",
+            "fields": [
+                {"key": "PATCHPILOT_JENKINS__ENABLED", "label": "Enabled", "type": "bool"},
+                {"key": "PATCHPILOT_JENKINS__URL", "label": "URL", "type": "text"},
+                {"key": "PATCHPILOT_JENKINS__USERNAME", "label": "Username", "type": "text"},
+                {"key": "PATCHPILOT_JENKINS__API_TOKEN", "label": "API token", "type": "secret"},
+            ],
+        },
+        {
+            "title": "CircleCI",
+            "fields": [
+                {"key": "PATCHPILOT_CIRCLECI__ENABLED", "label": "Enabled", "type": "bool"},
+                {"key": "PATCHPILOT_CIRCLECI__API_TOKEN", "label": "API token", "type": "secret"},
+            ],
+        },
+        {
+            "title": "Slack",
+            "fields": [
+                {"key": "PATCHPILOT_SLACK__ENABLED", "label": "Enabled", "type": "bool"},
+                {"key": "PATCHPILOT_SLACK__BOT_TOKEN", "label": "Bot token", "type": "secret"},
+                {"key": "PATCHPILOT_SLACK__SIGNING_SECRET", "label": "Signing secret", "type": "secret"},
+                {"key": "PATCHPILOT_SLACK__DEFAULT_CHANNEL", "label": "Default channel", "type": "text"},
+            ],
+        },
+        {
+            "title": "Sandbox",
+            "fields": [
+                {"key": "PATCHPILOT_SANDBOX__ENABLED", "label": "Enabled", "type": "bool"},
+                {"key": "PATCHPILOT_SANDBOX__TIMEOUT", "label": "Timeout (sec)", "type": "number"},
+                {"key": "PATCHPILOT_SANDBOX__MEMORY_LIMIT", "label": "Memory limit", "type": "text"},
+                {"key": "PATCHPILOT_SANDBOX__NETWORK_ENABLED", "label": "Network enabled", "type": "bool"},
+            ],
+        },
+        {
+            "title": "Pipeline",
+            "fields": [
+                {"key": "PATCHPILOT_PIPELINE__MAX_RETRIES", "label": "Max retries", "type": "number"},
+                {"key": "PATCHPILOT_PIPELINE__AUTO_MERGE", "label": "Auto merge", "type": "bool"},
+                {"key": "PATCHPILOT_PIPELINE__DRY_RUN", "label": "Dry run", "type": "bool"},
+                {"key": "PATCHPILOT_PIPELINE__SEVERITY_THRESHOLD", "label": "Severity threshold", "type": "select", "options": ["low", "medium", "high", "critical"]},
+            ],
+        },
+    ]
+
+    def get_value(key: str) -> str:
+        if key in env_map:
+            return env_map[key]
+        return ""
+
+    ui_html = f"""
+<!doctype html>
+<html lang=\"en\">
+<head>
+  <meta charset=\"utf-8\" />
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
+  <title>PatchPilot Config</title>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;600;700&family=IBM+Plex+Mono:wght@400;600&display=swap');
+    :root {{
+      --bg-1: #0f172a;
+      --bg-2: #1f2937;
+      --card: #0b1220;
+      --accent: #22d3ee;
+      --accent-2: #f59e0b;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --border: #1e293b;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      font-family: 'Space Grotesk', sans-serif;
+      color: var(--text);
+      background: radial-gradient(1200px 600px at 15% -10%, #1e3a8a 0%, transparent 60%),
+                  radial-gradient(1000px 700px at 85% -20%, #0f766e 0%, transparent 55%),
+                  linear-gradient(180deg, var(--bg-1), var(--bg-2));
+      min-height: 100vh;
+    }}
+    header {{
+      padding: 32px 28px 12px;
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+    }}
+    h1 {{ margin: 0; font-size: 28px; letter-spacing: 0.5px; }}
+    .subtitle {{ color: var(--muted); font-size: 14px; }}
+    .wrap {{ max-width: 1200px; margin: 0 auto; padding: 0 20px 48px; }}
+    .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }}
+    .card {{ background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 16px; }}
+    .card h2 {{ margin: 0 0 10px; font-size: 18px; }}
+    .field {{ margin-bottom: 12px; }}
+    label {{ display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }}
+    input, select {{
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: var(--text);
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 13px;
+    }}
+    .row {{ display: flex; gap: 12px; align-items: center; }}
+    .checkbox {{ width: auto; }}
+    .badge {{ display: inline-block; background: rgba(34, 211, 238, 0.1); color: var(--accent); padding: 2px 8px; border-radius: 999px; font-size: 12px; }}
+    .actions {{ display: flex; gap: 12px; padding: 18px 0; }}
+    button {{
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      border: none; color: #0b1220; font-weight: 700;
+      padding: 10px 16px; border-radius: 10px; cursor: pointer;
+    }}
+    .hint {{ color: var(--muted); font-size: 12px; }}
+    footer {{ color: var(--muted); font-size: 12px; margin-top: 10px; }}
+  </style>
+</head>
+<body>
+  <div class=\"wrap\">
+    <header>
+      <div>
+        <h1>PatchPilot Config</h1>
+        <div class=\"subtitle\">Edit .env settings and reload runtime config.</div>
+      </div>
+      <div class=\"badge\">{settings.app_name} v0.1.0</div>
+    </header>
+
+        <section class=\"grid\" style=\"margin-bottom: 18px;\">
+            <div class=\"card\">
+                <h2>Manual Trigger</h2>
+                <div class=\"field\">
+                    <label for=\"trigger_platform\">Platform</label>
+                    <select id=\"trigger_platform\">
+                        <option value=\"github\">GitHub</option>
+                        <option value=\"gitlab\">GitLab</option>
+                        <option value=\"jenkins\">Jenkins</option>
+                        <option value=\"circleci\">CircleCI</option>
+                    </select>
+                </div>
+                <div class=\"field\">
+                    <label for=\"trigger_repo\">Repo / Job</label>
+                    <input id=\"trigger_repo\" type=\"text\" placeholder=\"owner/repo or job name\" />
+                </div>
+                <div class=\"field\">
+                    <label for=\"trigger_branch\">Branch</label>
+                    <input id=\"trigger_branch\" type=\"text\" value=\"main\" />
+                </div>
+                <div class=\"field\">
+                    <label for=\"trigger_build\">Build URL (optional)</label>
+                    <input id=\"trigger_build\" type=\"text\" placeholder=\"https://...\" />
+                </div>
+                <div class=\"actions\">
+                    <button type=\"button\" onclick=\"triggerRun()\">Trigger</button>
+                    <div class=\"hint\" id=\"trigger_result\"></div>
+                </div>
+            </div>
+            <div class=\"card\">
+                <h2>Recent Runs</h2>
+                <div class=\"hint\" id=\"runs_hint\">Loading...</div>
+                <div id=\"runs_list\"></div>
+            </div>
+        </section>
+
+    <form method=\"post\" action=\"/ui/save\">
+      <div class=\"grid\">
+"""
+
+    for section in sections:
+        ui_html += f"<section class=\"card\"><h2>{section['title']}</h2>"
+        for field in section["fields"]:
+            key = field["key"]
+            ftype = field["type"]
+            label = field["label"]
+            value = get_value(key)
+
+            if ftype == "bool":
+                checked = "checked" if _env_to_bool(value, False) else ""
+                ui_html += (
+                    f"<div class=\"field row\">"
+                    f"<input class=\"checkbox\" type=\"checkbox\" name=\"{key}\" {checked} />"
+                    f"<label>{label}</label>"
+                    f"</div>"
+                )
+            elif ftype == "select":
+                options = field.get("options", [])
+                ui_html += f"<div class=\"field\"><label for=\"{key}\">{label}</label>"
+                ui_html += f"<select name=\"{key}\" id=\"{key}\">"
+                for opt in options:
+                    selected = "selected" if value.lower() == opt.lower() else ""
+                    ui_html += f"<option value=\"{opt}\" {selected}>{opt}</option>"
+                ui_html += "</select></div>"
+            elif ftype == "secret":
+                status = "set" if value else "empty"
+                ui_html += (
+                    f"<div class=\"field\"><label for=\"{key}\">{label}"
+                    f" <span class=\"badge\">{status}</span></label>"
+                    f"<input type=\"password\" id=\"{key}\" name=\"{key}\" placeholder=\"Leave blank to keep current\" />"
+                    f"</div>"
+                )
+            else:
+                step = field.get("step")
+                step_attr = f" step=\"{step}\"" if step else ""
+                ui_html += (
+                    f"<div class=\"field\"><label for=\"{key}\">{label}</label>"
+                    f"<input type=\"{ftype}\" id=\"{key}\" name=\"{key}\" value=\"{value}\"{step_attr} />"
+                    f"</div>"
+                )
+
+        ui_html += "</section>"
+
+    ui_html += """
+      </div>
+      <div class=\"actions\">
+        <button type=\"submit\">Save configuration</button>
+        <div class=\"hint\">Secrets are never displayed. Leave blank to keep existing values.</div>
+      </div>
+    </form>
+
+    <footer>
+      This updates .env and reloads settings for new requests. Restart the server for all changes to take effect.
+    </footer>
+  </div>
+
+    <script>
+        async function triggerRun() {
+            const payload = {
+                platform: document.getElementById('trigger_platform').value,
+                repo_full_name: document.getElementById('trigger_repo').value.trim(),
+                branch: document.getElementById('trigger_branch').value.trim(),
+                build_url: document.getElementById('trigger_build').value.trim(),
+            };
+
+            const result = document.getElementById('trigger_result');
+            result.textContent = 'Triggering...';
+
+            try {
+                const res = await fetch('/api/trigger', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    result.textContent = data.detail || 'Trigger failed';
+                    return;
+                }
+                result.textContent = `Triggered: ${data.run_id}`;
+                loadRuns();
+            } catch (err) {
+                result.textContent = 'Trigger failed';
+            }
+        }
+
+        function renderRuns(runs) {
+            const list = document.getElementById('runs_list');
+            const hint = document.getElementById('runs_hint');
+            if (!runs.length) {
+                hint.textContent = 'No runs yet.';
+                list.innerHTML = '';
+                return;
+            }
+            hint.textContent = '';
+            list.innerHTML = runs.map(r => {
+                const title = `${r.platform} • ${r.repo_full_name || 'n/a'}`;
+                const status = r.status || 'unknown';
+                const severity = r.severity || 'n/a';
+                return `<div style="padding:8px 0; border-bottom:1px solid #1e293b;">
+                    <div style="font-weight:600;">${title}</div>
+                    <div class="hint">${status} • severity: ${severity} • run: ${r.run_id}</div>
+                </div>`;
+            }).join('');
+        }
+
+        async function loadRuns() {
+            try {
+                const res = await fetch('/api/runs?limit=8');
+                const data = await res.json();
+                renderRuns(data.runs || []);
+            } catch (err) {
+                document.getElementById('runs_hint').textContent = 'Failed to load runs.';
+            }
+        }
+
+        loadRuns();
+    </script>
+</body>
+</html>
+"""
+
+    return HTMLResponse(ui_html)
+
+
+@ui_router.post("/ui/save")
+async def save_config(request: Request):
+    form = dict(await request.form())
+    env_map = _load_env_map()
+
+    updates: dict[str, str] = {}
+    for key, value in form.items():
+        if key.endswith("__API_KEY") or key.endswith("_TOKEN") or "SECRET" in key:
+            if value:
+                updates[key] = value
+            else:
+                # Preserve existing secret when blank
+                if key in env_map:
+                    updates[key] = env_map[key]
+            continue
+
+        if key in {"PATCHPILOT_DEBUG", "PATCHPILOT_GITHUB__ENABLED", "PATCHPILOT_GITHUB__AUTO_CREATE_PR", "PATCHPILOT_GITHUB__PR_DRAFT",
+                   "PATCHPILOT_GITLAB__ENABLED", "PATCHPILOT_JENKINS__ENABLED", "PATCHPILOT_CIRCLECI__ENABLED",
+                   "PATCHPILOT_SLACK__ENABLED", "PATCHPILOT_SANDBOX__ENABLED", "PATCHPILOT_SANDBOX__NETWORK_ENABLED",
+                   "PATCHPILOT_PIPELINE__AUTO_MERGE", "PATCHPILOT_PIPELINE__DRY_RUN"}:
+            updates[key] = _bool_to_env(True)
+            continue
+
+        updates[key] = value
+
+    # Handle unchecked checkboxes (missing keys)
+    bool_keys = [
+        "PATCHPILOT_DEBUG",
+        "PATCHPILOT_GITHUB__ENABLED",
+        "PATCHPILOT_GITHUB__AUTO_CREATE_PR",
+        "PATCHPILOT_GITHUB__PR_DRAFT",
+        "PATCHPILOT_GITLAB__ENABLED",
+        "PATCHPILOT_JENKINS__ENABLED",
+        "PATCHPILOT_CIRCLECI__ENABLED",
+        "PATCHPILOT_SLACK__ENABLED",
+        "PATCHPILOT_SANDBOX__ENABLED",
+        "PATCHPILOT_SANDBOX__NETWORK_ENABLED",
+        "PATCHPILOT_PIPELINE__AUTO_MERGE",
+        "PATCHPILOT_PIPELINE__DRY_RUN",
+    ]
+    for key in bool_keys:
+        if key not in form:
+            updates[key] = _bool_to_env(False)
+
+    _write_env_map(updates)
+    get_settings(reload=True)
+
+    return RedirectResponse(url="/ui", status_code=303)

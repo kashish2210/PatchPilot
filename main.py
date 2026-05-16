@@ -54,10 +54,11 @@ def create_app() -> FastAPI:
 
     # ── Register Routers ──────────────────────────────────────────────
     from api.webhook import router as webhook_router
-    from api.routes import router as api_router
+    from api.routes import router as api_router, ui_router
 
     app.include_router(webhook_router)
     app.include_router(api_router)
+    app.include_router(ui_router)
 
     # ── Root ──────────────────────────────────────────────────────────
     @app.get("/", tags=["root"])
