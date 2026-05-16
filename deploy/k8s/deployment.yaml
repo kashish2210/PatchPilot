@@ -1,0 +1,19 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: patchpilot
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: patchpilot
+  template:
+    metadata:
+      labels:
+        app: patchpilot
+    spec:
+      containers:
+      - name: patchpilot
+        image: patchpilot:latest
+        ports:
+        - containerPort: 8000

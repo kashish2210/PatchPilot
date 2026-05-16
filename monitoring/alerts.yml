@@ -1,0 +1,5 @@
+groups:
+  - name: patchpilot
+    rules:
+      - alert: HighFailureRate
+        expr: rate(patchpilot_runs_total{status="failed"}[5m]) > 0.1

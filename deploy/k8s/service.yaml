@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: patchpilot
+spec:
+  selector:
+    app: patchpilot
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 8000
