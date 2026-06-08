@@ -43,6 +43,8 @@ class ManualTriggerRequest(BaseModel):
     commit_sha: str = ""
     workflow_name: str = ""
     job_name: str = ""
+    job_id: str = ""
+    raw_log: str = ""
 
 
 class RetryRequest(BaseModel):
@@ -150,6 +152,8 @@ async def trigger_pipeline(req: ManualTriggerRequest):
         commit_sha=req.commit_sha,
         workflow_name=req.workflow_name,
         job_name=req.job_name,
+        job_id=req.job_id,
+        raw_log=req.raw_log,
     )
 
     # Fire-and-forget in background
@@ -185,6 +189,8 @@ async def retry_run(req: RetryRequest):
         commit_sha=original.commit_sha,
         workflow_name=original.workflow_name,
         job_name=original.job_name,
+        job_id=original.job_id,
+        raw_log=original.raw_log,
     )
 
     import asyncio
@@ -463,7 +469,7 @@ async def config_ui():
     .card h2 {{ margin: 0 0 10px; font-size: 18px; }}
     .field {{ margin-bottom: 12px; }}
     label {{ display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }}
-    input, select {{
+    input, select, textarea {{
       width: 100%;
       padding: 10px 12px;
       border-radius: 10px;
@@ -472,6 +478,11 @@ async def config_ui():
       color: var(--text);
       font-family: 'IBM Plex Mono', monospace;
       font-size: 13px;
+    }}
+    textarea {{
+      min-height: 180px;
+      resize: vertical;
+      line-height: 1.45;
     }}
     .row {{ display: flex; gap: 12px; align-items: center; }}
     .checkbox {{ width: auto; }}
@@ -519,6 +530,10 @@ async def config_ui():
                 <div class=\"field\">
                     <label for=\"trigger_build\">Build URL (optional)</label>
                     <input id=\"trigger_build\" type=\"text\" placeholder=\"https://...\" />
+                </div>
+                <div class=\"field\">
+                    <label for=\"trigger_log\">Paste CI log (optional)</label>
+                    <textarea id=\"trigger_log\" placeholder=\"Paste a failed build log here to run the AI agents without connecting a CI provider.\"></textarea>
                 </div>
                 <div class=\"actions\">
                     <button type=\"button\" onclick=\"triggerRun()\">Trigger</button>
@@ -599,6 +614,7 @@ async def config_ui():
                 repo_full_name: document.getElementById('trigger_repo').value.trim(),
                 branch: document.getElementById('trigger_branch').value.trim(),
                 build_url: document.getElementById('trigger_build').value.trim(),
+                raw_log: document.getElementById('trigger_log').value,
             };
 
             const result = document.getElementById('trigger_result');

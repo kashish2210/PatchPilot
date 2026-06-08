@@ -79,7 +79,7 @@ def create_app() -> FastAPI:
     # ── Startup / Shutdown Events ─────────────────────────────────────
     @app.on_event("startup")
     async def on_startup():
-        logger.info(f"🚀 {settings.app_name} starting on {settings.app_host}:{settings.app_port}")
+        logger.info(f"{settings.app_name} starting on {settings.app_host}:{settings.app_port}")
         logger.info(f"   AI: {settings.primary_provider.value} (fallback: {settings.fallback_provider.value})")
         logger.info(f"   Integrations: {settings.get_enabled_integrations() or 'none enabled'}")
         logger.info(f"   Sandbox: {'enabled' if settings.sandbox.enabled else 'disabled'}")
@@ -87,7 +87,7 @@ def create_app() -> FastAPI:
 
     @app.on_event("shutdown")
     async def on_shutdown():
-        logger.info(f"🛑 {settings.app_name} shutting down")
+        logger.info(f"{settings.app_name} shutting down")
 
     return app
 

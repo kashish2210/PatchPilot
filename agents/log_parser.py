@@ -45,6 +45,8 @@ class LogParserAgent:
 
     async def parse(self, raw_log: str) -> ErrorSignature:
         """Parse raw log into an ErrorSignature."""
+        raw_log = self._normalize_log(raw_log)
+
         # Pre-process: trim to last N lines if too long
         lines = raw_log.split("\n")
         if len(lines) > 500:
@@ -76,15 +78,19 @@ class LogParserAgent:
         result = {}
 
         # Python traceback
-        tb_match = re.search(
-            r'File "([^"]+)", line (\d+).*?\n\s*(.+)\n(\w+Error: .+)',
-            log, re.DOTALL
-        )
-        if tb_match:
-            result["file_path"] = tb_match.group(1)
-            result["line_number"] = int(tb_match.group(2))
-            result["error_type"] = tb_match.group(4).split(":")[0]
-            result["error_message"] = tb_match.group(4)
+        frame_match = re.search(r'File "([^"]+)", line (\d+)', log)
+        py_error_match = re.search(r"((?:\w+Error|\w+Exception): .+)", log)
+        if frame_match and py_error_match:
+            result["file_path"] = frame_match.group(1)
+            result["line_number"] = int(frame_match.group(2))
+            result["error_type"] = py_error_match.group(1).split(":", 1)[0]
+            result["error_message"] = py_error_match.group(1)
+            result["language"] = "python"
+
+        # Python single-line exception fallback
+        if py_error_match and "error_message" not in result:
+            result["error_type"] = py_error_match.group(1).split(":", 1)[0]
+            result["error_message"] = py_error_match.group(1)
             result["language"] = "python"
 
         # Java/Maven
@@ -109,4 +115,32 @@ class LogParserAgent:
         if exit_match:
             result["exit_code"] = int(exit_match.group(1))
 
+        if result:
+            result["raw_snippet"] = self._error_window(log)
+
         return result if result else None
+
+    def _normalize_log(self, log: str) -> str:
+        """Remove CI decorations that obscure stack traces."""
+        ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+        log = ansi.sub("", log)
+
+        cleaned = []
+        for line in log.splitlines():
+            line = re.sub(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z\s+\d\d[OE]\s?", "", line)
+            line = re.sub(r"^section_(?:start|end):[^ ]+\s?", "", line)
+            if line == "+":
+                continue
+            cleaned.append(line.rstrip())
+
+        return "\n".join(cleaned)
+
+    def _error_window(self, log: str, radius: int = 12) -> str:
+        lines = log.splitlines()
+        markers = ("Traceback", "Error:", "Exception:", "ERROR: Job failed", "exit code")
+        for idx, line in enumerate(lines):
+            if any(marker in line for marker in markers):
+                start = max(0, idx - radius)
+                end = min(len(lines), idx + radius + 1)
+                return "\n".join(lines[start:end])
+        return "\n".join(lines[-50:])

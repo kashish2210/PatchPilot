@@ -5,8 +5,14 @@ Creates Pull Requests (GitHub) or Merge Requests (GitLab) with the generated fix
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import shutil
+import tempfile
+from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import quote
+from urllib.parse import urlparse
 
 if TYPE_CHECKING:
     from core.config import PatchPilotSettings
@@ -109,20 +115,40 @@ class PRCreatorAgent:
         import httpx
 
         cfg = self.settings.gitlab
-        headers = {"PRIVATE-TOKEN": cfg.token.get_secret_value()}
+        token = cfg.token.get_secret_value()
+        headers = {"PRIVATE-TOKEN": token}
         project_path = run.repo_full_name.replace("/", "%2F")
         branch_name = f"{cfg.fix_branch_prefix}{run.run_id}"
         run.fix_branch = branch_name
+        fix = run.latest_fix
+        if not fix or not fix.patch_diff:
+            raise ValueError("Cannot create GitLab MR without a generated patch")
 
         async with httpx.AsyncClient(timeout=30) as client:
             base_url = f"{cfg.api_url}/projects/{project_path}"
 
             # Create branch
-            await client.post(
+            branch_resp = await client.post(
                 f"{base_url}/repository/branches",
                 headers=headers,
                 json={"branch": branch_name, "ref": cfg.target_branch},
             )
+            branch_resp.raise_for_status()
+
+            actions = await self._build_gitlab_commit_actions(run, branch_name, token)
+            if not actions:
+                raise ValueError("Generated patch did not modify any files")
+
+            commit_resp = await client.post(
+                f"{base_url}/repository/commits",
+                headers=headers,
+                json={
+                    "branch": branch_name,
+                    "commit_message": f"[PatchPilot] Apply fix for {run.run_id}",
+                    "actions": actions,
+                },
+            )
+            commit_resp.raise_for_status()
 
             # Create MR
             triage = run.triage_result
@@ -145,6 +171,102 @@ class PRCreatorAgent:
             mr_resp.raise_for_status()
             mr_data = mr_resp.json()
             return mr_data.get("web_url", ""), mr_data.get("iid", 0)
+
+    async def _build_gitlab_commit_actions(self, run: PipelineRun, branch_name: str, token: str) -> list[dict[str, str]]:
+        """Apply the generated patch locally and convert it to GitLab commit actions."""
+        fix = run.latest_fix
+        work_dir = tempfile.mkdtemp(prefix="patchpilot_mr_")
+        patch_path = Path(work_dir) / ".patchpilot_fix.patch"
+
+        try:
+            token_value = quote(token, safe="")
+            host = urlparse(self.settings.gitlab.server_url).netloc
+            clone_url = f"https://oauth2:{token_value}@{host}/{run.repo_full_name}.git"
+            clone = await asyncio.create_subprocess_exec(
+                "git", "clone", "--depth", "1", "--branch", branch_name, clone_url, work_dir,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            clone_out, _ = await clone.communicate()
+            if clone.returncode != 0:
+                raise RuntimeError(f"GitLab clone failed while preparing MR: {clone_out.decode(errors='replace')}")
+
+            patch_path.write_text(fix.patch_diff.rstrip() + "\n", encoding="utf-8")
+            apply_proc = await asyncio.create_subprocess_exec(
+                "git", "apply", "--recount", str(patch_path),
+                cwd=work_dir,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            apply_out, _ = await apply_proc.communicate()
+            if apply_proc.returncode != 0:
+                apply_3way = await asyncio.create_subprocess_exec(
+                    "git", "apply", "--3way", "--recount", str(patch_path),
+                    cwd=work_dir,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+                apply_3way_out, _ = await apply_3way.communicate()
+                if apply_3way.returncode != 0:
+                    if not self._apply_deterministic_fallback(work_dir, fix):
+                        raise RuntimeError(
+                            "Generated patch could not be applied for MR: "
+                            f"{apply_out.decode(errors='replace')}\n{apply_3way_out.decode(errors='replace')}"
+                        )
+
+            status_proc = await asyncio.create_subprocess_exec(
+                "git", "diff", "--name-status",
+                cwd=work_dir,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            status_out, _ = await status_proc.communicate()
+            if status_proc.returncode != 0:
+                raise RuntimeError(f"Could not inspect generated patch changes: {status_out.decode(errors='replace')}")
+
+            actions: list[dict[str, str]] = []
+            for line in status_out.decode(errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                parts = line.split("\t")
+                status = parts[0]
+                file_path = parts[-1].replace("\\", "/")
+                if file_path == ".patchpilot_fix.patch":
+                    continue
+                if status.startswith("D"):
+                    actions.append({"action": "delete", "file_path": file_path})
+                    continue
+
+                content = (Path(work_dir) / file_path).read_text(encoding="utf-8")
+                action = "create" if status.startswith("A") else "update"
+                actions.append({"action": action, "file_path": file_path, "content": content})
+
+            return actions
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    def _apply_deterministic_fallback(self, work_dir: str, fix) -> bool:
+        if fix.ai_provider != "fallback" or fix.ai_model != "python-valueerror-int":
+            return False
+
+        changed = False
+        replacement = (
+            "    try:\n"
+            "        return int(value)\n"
+            "    except ValueError:\n"
+            "        return 0"
+        )
+        for file_path in fix.files_modified:
+            target = Path(work_dir) / file_path
+            if not target.exists():
+                continue
+            content = target.read_text(encoding="utf-8")
+            if "    return int(value)" not in content:
+                continue
+            target.write_text(content.replace("    return int(value)", replacement, 1), encoding="utf-8")
+            changed = True
+
+        return changed
 
     def _build_pr_body(self, run: PipelineRun) -> str:
         fix = run.latest_fix

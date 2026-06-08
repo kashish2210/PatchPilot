@@ -29,6 +29,23 @@ def get_supervisor() -> Supervisor:
     return _supervisor
 
 
+async def parse_json_payload(request: Request) -> dict[str, Any]:
+    """Return webhook JSON or a client error for empty/malformed requests."""
+    body = await request.body()
+    if not body:
+        raise HTTPException(status_code=400, detail="Webhook request body must be JSON")
+
+    try:
+        payload = await request.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Malformed JSON webhook payload") from exc
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Webhook JSON payload must be an object")
+
+    return payload
+
+
 # ── GitHub Webhook ────────────────────────────────────────────────────
 
 @router.post("/github")
@@ -48,7 +65,7 @@ async def github_webhook(
         if not hmac.compare_digest(expected, x_hub_signature_256):
             raise HTTPException(status_code=401, detail="Invalid signature")
 
-    payload = await request.json()
+    payload = await parse_json_payload(request)
 
     # Only process failed workflow runs
     if x_github_event == "workflow_run":
@@ -91,7 +108,7 @@ async def gitlab_webhook(
     if secret and x_gitlab_token != secret:
         raise HTTPException(status_code=401, detail="Invalid token")
 
-    payload = await request.json()
+    payload = await parse_json_payload(request)
     object_kind = payload.get("object_kind", "")
 
     if object_kind == "pipeline":
@@ -123,7 +140,7 @@ async def gitlab_webhook(
 async def jenkins_webhook(request: Request):
     """Receive Jenkins webhook/notification events."""
     settings = get_settings()
-    payload = await request.json()
+    payload = await parse_json_payload(request)
 
     build = payload.get("build", {})
     result = build.get("status") or build.get("phase")
@@ -162,7 +179,7 @@ async def circleci_webhook(
         if not hmac.compare_digest(expected, sig_value):
             raise HTTPException(status_code=401, detail="Invalid signature")
 
-    payload = await request.json()
+    payload = await parse_json_payload(request)
     event_type = payload.get("type", "")
 
     if event_type in ("workflow-completed", "job-completed"):

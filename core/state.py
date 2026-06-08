@@ -6,12 +6,15 @@ Uses SQLite for persistence with async support.
 """
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Optional
 
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger("patchpilot.core.state")
 
 
 class PipelineStatus(str, Enum):
@@ -86,6 +89,7 @@ class PipelineRun(BaseModel):
     build_url: str = ""
     workflow_name: str = ""
     job_name: str = ""
+    job_id: str = ""
     
     # Processing results
     raw_log: str = ""
@@ -110,6 +114,10 @@ class PipelineRun(BaseModel):
     def update_status(self, status: PipelineStatus, error: str = ""):
         self.status = status
         self.updated_at = datetime.now(timezone.utc)
+        if error:
+            logger.info(f"[{self.run_id}] status -> {status.value}: {error}")
+        else:
+            logger.info(f"[{self.run_id}] status -> {status.value}")
         if error:
             self.error_message = error
         if status in (PipelineStatus.COMPLETED, PipelineStatus.FAILED):

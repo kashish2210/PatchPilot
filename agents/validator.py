@@ -41,7 +41,15 @@ class ValidatorAgent:
 
             # Clone repo and apply patch
             applier = PatchApplier()
-            work_dir = await applier.setup_workspace(run.repo_full_name, run.branch, run.commit_sha)
+            clone_url = ""
+            if run.platform == "gitlab":
+                clone_url = applier.gitlab_clone_url(
+                    self.settings.gitlab.server_url,
+                    run.repo_full_name,
+                    self.settings.gitlab.token.get_secret_value(),
+                )
+
+            work_dir = await applier.setup_workspace(run.repo_full_name, run.branch, run.commit_sha, clone_url)
             apply_ok, apply_out = await applier.apply_patch(work_dir, fix.patch_diff)
 
             if not apply_ok:

@@ -71,29 +71,58 @@ class LogLoaderAgent:
         import httpx
 
         cfg = self.settings.gitlab
-        headers = {"PRIVATE-TOKEN": cfg.token.get_secret_value()}
+        token = cfg.token.get_secret_value()
+        if not token:
+            raise ValueError("GitLab API token is required to fetch failed job logs")
+
+        headers = {"PRIVATE-TOKEN": token}
         project_path = run.repo_full_name.replace("/", "%2F")
+        pipeline_id = run.workflow_name or run.build_url.rstrip("/").split("/")[-1]
+        job_id = run.job_id
+        if not pipeline_id and not job_id:
+            raise ValueError("GitLab pipeline id is required to fetch failed jobs")
 
         async with httpx.AsyncClient(timeout=60) as client:
+            if job_id:
+                trace = await self._get_gitlab_job_trace(client, cfg.api_url, project_path, job_id, headers)
+                if cfg.max_trace_lines:
+                    lines = trace.split("\n")
+                    trace = "\n".join(lines[-cfg.max_trace_lines:])
+                return f"=== Job: {run.job_name or job_id} ===\n{trace}"
+
             # Get pipeline jobs
-            jobs_url = f"{cfg.api_url}/projects/{project_path}/pipelines/{run.build_url.split('/')[-1]}/jobs"
+            jobs_url = f"{cfg.api_url}/projects/{project_path}/pipelines/{pipeline_id}/jobs"
             resp = await client.get(jobs_url, headers=headers)
-            resp.raise_for_status()
+            self._raise_gitlab_status(resp, "list pipeline jobs")
             jobs = resp.json()
 
             logs = []
             for job in jobs:
                 if job.get("status") == "failed":
-                    trace_url = f"{cfg.api_url}/projects/{project_path}/jobs/{job['id']}/trace"
-                    trace_resp = await client.get(trace_url, headers=headers)
-                    if trace_resp.status_code == 200:
-                        trace = trace_resp.text
-                        if cfg.max_trace_lines:
-                            lines = trace.split("\n")
-                            trace = "\n".join(lines[-cfg.max_trace_lines:])
-                        logs.append(f"=== Job: {job['name']} ===\n{trace}")
+                    trace = await self._get_gitlab_job_trace(
+                        client, cfg.api_url, project_path, str(job["id"]), headers
+                    )
+                    if cfg.max_trace_lines:
+                        lines = trace.split("\n")
+                        trace = "\n".join(lines[-cfg.max_trace_lines:])
+                    logs.append(f"=== Job: {job['name']} ===\n{trace}")
 
             return "\n\n".join(logs) if logs else "No failure logs found"
+
+    async def _get_gitlab_job_trace(self, client, api_url: str, project_path: str, job_id: str, headers: dict) -> str:
+        trace_url = f"{api_url}/projects/{project_path}/jobs/{job_id}/trace"
+        trace_resp = await client.get(trace_url, headers=headers)
+        self._raise_gitlab_status(trace_resp, "fetch job trace")
+        return trace_resp.text
+
+    def _raise_gitlab_status(self, response, action: str) -> None:
+        if response.status_code in (401, 403):
+            raise PermissionError(
+                f"GitLab API refused to {action}. Check PATCHPILOT_GITLAB__TOKEN: "
+                "it must be a GitLab personal/project access token with read_api permission "
+                "and access to this project."
+            )
+        response.raise_for_status()
 
     async def _load_jenkins(self, run: PipelineRun) -> str:
         """Fetch console output from Jenkins."""

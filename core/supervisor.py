@@ -134,9 +134,12 @@ class Supervisor:
         start = time.time()
         try:
             # Step 1: Load log
-            run.update_status(PipelineStatus.LOADING_LOG)
-            loader = LogLoaderAgent(self.settings)
-            run.raw_log = await loader.load(run)
+            if run.raw_log.strip():
+                logger.info(f"[{run.run_id}] Using raw log supplied with the run")
+            else:
+                run.update_status(PipelineStatus.LOADING_LOG)
+                loader = LogLoaderAgent(self.settings)
+                run.raw_log = await loader.load(run)
 
             # Step 2: Parse log
             run.update_status(PipelineStatus.PARSING)
@@ -169,7 +172,7 @@ class Supervisor:
                 run.fix_attempts.append(fix)
 
                 # Step 6: Validate
-                if self.settings.sandbox.enabled:
+                if self.settings.sandbox.enabled and run.repo_full_name and run.commit_sha:
                     run.update_status(PipelineStatus.VALIDATING)
                     validator = ValidatorAgent(self.settings)
                     fix.validation_passed, fix.validation_output = await validator.validate(run, fix)
@@ -177,6 +180,7 @@ class Supervisor:
                         break
                 else:
                     fix.validation_passed = True
+                    fix.validation_output = "Validation skipped - no repository checkout context or sandbox disabled"
                     break
 
             if not run.fix_attempts or not run.latest_fix.validation_passed:
@@ -216,10 +220,24 @@ class Supervisor:
             run.build_url = payload.get("workflow_run", {}).get("html_url", "")
             run.workflow_name = payload.get("workflow_run", {}).get("name", "")
         elif platform == "gitlab":
+            attrs = payload.get("object_attributes", {})
+            pipeline_id = attrs.get("id") or payload.get("pipeline_id")
+            job_id = payload.get("build_id") or payload.get("job", {}).get("id")
             run.repo_full_name = payload.get("project", {}).get("path_with_namespace", "")
-            run.branch = payload.get("ref", "").replace("refs/heads/", "")
-            run.commit_sha = payload.get("sha", "")
-            run.build_url = payload.get("build_url", "")
+            run.branch = (
+                payload.get("ref")
+                or attrs.get("ref")
+                or payload.get("build_ref", "")
+            ).replace("refs/heads/", "")
+            run.commit_sha = payload.get("sha") or attrs.get("sha") or payload.get("build_sha", "")
+            run.build_url = (
+                payload.get("build_url")
+                or attrs.get("url")
+                or str(pipeline_id or "")
+            )
+            run.workflow_name = str(pipeline_id or "")
+            run.job_name = payload.get("build_name", "")
+            run.job_id = str(job_id or "")
         elif platform == "jenkins":
             run.repo_full_name = payload.get("project", {}).get("full_name", "")
             run.branch = payload.get("branch", "")
